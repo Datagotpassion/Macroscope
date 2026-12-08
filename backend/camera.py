@@ -59,13 +59,135 @@ FULL_SKIP_FRAMES = 2
 ROI_PADDING = 1.0
 
 
+# ── 曝光 / 白平衡 / ISP 设置 ──
+# 默认全自动 (和以前一样)。"fixed" 把曝光时间、模拟增益 (和给了的话白平衡增益) 定死,
+# 定时拍摄的每一张亮度和颜色才可比;denoise / sharpness 控制 ISP 的降噪和锐化,
+# 关掉后照片更接近传感器原始信号 (比较光圈、光源时不会被 ISP 处理盖住)。
+AUTO_EXPOSURE = {"mode": "auto", "denoise": "auto", "sharpness": None}
+DENOISE_MODES = {"off": 0, "fast": 1, "high_quality": 2}   # libcamera NoiseReductionMode
+VIDEO_FRAME_US = 33333          # 常驻 (视频) 配置的帧时长;更长的固定曝光要把帧时长放宽
+
+
+def normalize_exposure(s: dict | None) -> dict:
+    """校验并补全曝光设置;不合法抛 ValueError (接口层转成 400)。"""
+    s = dict(s or {})
+    mode = s.get("mode", "auto")
+    if mode not in ("auto", "fixed"):
+        raise ValueError(f"mode must be 'auto' or 'fixed', not {mode!r}")
+    out = {"mode": mode}
+    if mode == "fixed":
+        try:
+            exp = int(round(float(s["exposure_us"])))
+            gain = float(s["gain"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("fixed exposure needs exposure_us and gain")
+        mult = s.get("exposure_multiple_us")
+        if mult:
+            mult = int(mult)
+            if not 1 <= mult <= 100000:
+                raise ValueError("exposure_multiple_us must be 1..100000")
+            exp = max(mult, int(round(exp / mult)) * mult)   # 曝光取 LED 帧周期的整数倍 → 无卷帘条纹
+            out["exposure_multiple_us"] = mult
+        if not 50 <= exp <= 1_000_000:
+            raise ValueError("exposure_us must be 50..1000000 (1 s)")
+        if not 1.0 <= gain <= 16.0:
+            raise ValueError("gain must be 1.0..16.0")
+        out["exposure_us"], out["gain"] = exp, round(gain, 4)
+        cg = s.get("colour_gains")
+        if cg is not None:
+            if len(cg) != 2 or not all(0.3 <= float(v) <= 10.0 for v in cg):
+                raise ValueError("colour_gains must be [red, blue], each 0.3..10")
+            out["colour_gains"] = [round(float(cg[0]), 4), round(float(cg[1]), 4)]
+        else:
+            out["colour_gains"] = None      # 曝光固定、白平衡仍自动
+    dn = s.get("denoise", "auto")
+    if dn not in ("auto", *DENOISE_MODES):
+        raise ValueError(f"denoise must be auto/off/fast/high_quality, not {dn!r}")
+    out["denoise"] = dn
+    sh = s.get("sharpness")
+    if sh is not None:
+        sh = float(sh)
+        if not 0.0 <= sh <= 16.0:
+            raise ValueError("sharpness must be 0..16 (1 = libcamera default)")
+    out["sharpness"] = sh
+    return out
+
+
+def exposure_controls(s: dict, video: bool = True) -> tuple[dict, dict]:
+    """设置 → (核心控件, 可选控件)。可选控件 (降噪/锐化) 个别 libcamera 版本可能不支持,单独下发。
+
+    video=True 是常驻双流配置:denoise=auto 时显式恢复视频默认 (fast),否则之前设过的 off 会一直留着;
+    12MP 静帧配置每次 configure 都会带回它自己的默认 (high_quality),auto 时不用管。
+    """
+    core: dict = {}
+    if s["mode"] == "fixed":
+        exp = int(s["exposure_us"])
+        core.update(AeEnable=False, ExposureTime=exp, AnalogueGain=float(s["gain"]))
+        if s.get("colour_gains"):
+            core.update(AwbEnable=False, ColourGains=tuple(s["colour_gains"]))
+        else:
+            core["AwbEnable"] = True
+        if video:
+            frame = max(VIDEO_FRAME_US, exp + 2000)
+            core["FrameDurationLimits"] = (frame, frame)
+    else:
+        core.update(AeEnable=True, AwbEnable=True)
+        if video:
+            core["FrameDurationLimits"] = (VIDEO_FRAME_US, VIDEO_FRAME_US)
+    opt: dict = {}
+    if s.get("denoise", "auto") != "auto":
+        opt["NoiseReductionMode"] = DENOISE_MODES[s["denoise"]]
+    elif video:
+        opt["NoiseReductionMode"] = DENOISE_MODES["fast"]
+    if s.get("sharpness") is not None:
+        opt["Sharpness"] = float(s["sharpness"])
+    elif video:
+        opt["Sharpness"] = 1.0
+    return core, opt
+
+
+def summarize_metadata(md: dict | None, settings: dict | None = None) -> dict:
+    """libcamera 帧元数据 → 记录用的精简字典 (曝光 µs、增益、白平衡增益、色温、照度…)。"""
+    md = md or {}
+    out: dict = {}
+    if "ExposureTime" in md:
+        out["exposure_us"] = int(md["ExposureTime"])
+    if "AnalogueGain" in md:
+        out["gain"] = round(float(md["AnalogueGain"]), 3)
+    if "DigitalGain" in md:
+        out["digital_gain"] = round(float(md["DigitalGain"]), 3)
+    if md.get("ColourGains"):
+        out["colour_gains"] = [round(float(v), 3) for v in md["ColourGains"]]
+    if "ColourTemperature" in md:
+        out["colour_temp_k"] = int(md["ColourTemperature"])
+    if "Lux" in md:
+        out["lux"] = round(float(md["Lux"]), 1)
+    if "FrameDuration" in md:
+        out["frame_us"] = int(md["FrameDuration"])
+    if "SensorTimestamp" in md:
+        out["sensor_ts_ns"] = int(md["SensorTimestamp"])
+    if settings:
+        out["exposure_mode"] = settings.get("mode", "auto")
+        if settings.get("denoise", "auto") != "auto":
+            out["denoise"] = settings["denoise"]
+        if settings.get("sharpness") is not None:
+            out["sharpness"] = settings["sharpness"]
+    return out
+
+
 class _Backend:
     """相机后端的抽象基类。"""
+
+    # 最近一次静帧 (main 流 / 12MP) 的 libcamera 元数据;类属性给默认值,测试里的假后端不用初始化
+    last_metadata: dict = {}
+    exposure: dict = AUTO_EXPOSURE
 
     def configure_still(self) -> None: ...
     def configure_preview(self) -> None: ...
     def capture_array(self, preview: bool = False) -> np.ndarray: ...
     def capture_full(self) -> np.ndarray: ...
+    def capture_raw_dng(self, path: str) -> dict: ...
+    def set_exposure(self, settings: dict) -> None: ...
     def set_roi(self, cx: float, cy: float, r: float) -> None: ...
     def clear_roi(self) -> None: ...
     def lock_exposure(self) -> None: ...
@@ -136,10 +258,68 @@ class PiCameraBackend(_Backend):
             except Exception as e:  # noqa: BLE001 —— lores 有问题就永久退回主流缩放,不影响定时拍摄
                 _log(f"[camera] lores 预览失败 ({e!r}),永久改用主流缩放预览")
                 self._lores = False
-        bgr = np.ascontiguousarray(self._cam.capture_array("main"))  # RGB888 = [B,G,R]
         if preview:  # 无 lores 时的回退:抓主流再缩小到预览尺寸
-            bgr = cv2.resize(bgr, PREVIEW_SIZE, interpolation=cv2.INTER_AREA)
+            bgr = np.ascontiguousarray(self._cam.capture_array("main"))
+            return cv2.resize(bgr, PREVIEW_SIZE, interpolation=cv2.INTER_AREA)
+        bgr, self.last_metadata = self._grab_main()
         return bgr
+
+    def _grab_main(self, md_fallback: dict | None = None) -> tuple[np.ndarray, dict]:
+        """抓一帧 main (RGB888 = [B,G,R]) 并拿到这一帧自己的元数据 (同一个 request,不会错帧)。"""
+        if hasattr(self._cam, "capture_request"):
+            req = self._cam.capture_request()
+            try:
+                return np.ascontiguousarray(req.make_array("main")), dict(req.get_metadata() or {})
+            finally:
+                req.release()
+        return np.ascontiguousarray(self._cam.capture_array("main")), dict(md_fallback or {})
+
+    def _custom_exposure(self) -> bool:
+        return self.exposure != AUTO_EXPOSURE
+
+    def _apply_exposure(self, video: bool = True) -> None:
+        """把当前曝光设置下发给相机。可选控件 (降噪/锐化) 不支持时只记日志,不影响拍照。"""
+        core, opt = exposure_controls(self.exposure, video=video)
+        self._cam.set_controls(core)
+        for k, v in opt.items():
+            try:
+                self._cam.set_controls({k: v})
+            except Exception as e:  # noqa: BLE001
+                _log(f"[camera] control {k}={v} not applied: {e!r}")
+
+    def set_exposure(self, settings: dict) -> None:
+        self.exposure = normalize_exposure(settings)
+        self._apply_exposure(video=True)
+
+    def _full_config(self):
+        if self._full_cfg is None:
+            self._full_cfg = self._cam.create_still_configuration(
+                main={"size": FULL_SIZE, "format": "RGB888"},
+                raw={"size": FULL_SIZE},
+                buffer_count=1,
+            )
+        return self._full_cfg
+
+    def _in_full_mode(self, fn):
+        """临时切到 12MP 配置执行 fn(),无论成败都切回常驻配置 (并恢复曝光设置)。"""
+        cfg = self._full_config()
+        custom = self._custom_exposure()
+        self._cam.stop()
+        try:
+            self._cam.configure(cfg)
+            if custom:   # configure 会带回静帧配置自己的默认控件,固定曝光要在 start 前重新下发
+                self._apply_exposure(video=False)
+            self._cam.start()
+            md = {}
+            for _ in range(FULL_SKIP_FRAMES):
+                md = self._cam.capture_metadata()
+            return fn(md)
+        finally:
+            self._cam.stop()
+            self._cam.configure(self._cfg)
+            if custom:
+                self._apply_exposure(video=True)
+            self._cam.start()
 
     def capture_full(self) -> np.ndarray:
         """临时切到 12MP 全分辨率 (raw 4056x3040) 拍一张,再切回常驻的双流配置。
@@ -149,23 +329,25 @@ class PiCameraBackend(_Backend):
         预览/对正/对焦仍走常驻配置。无论成败都切回常驻配置;切回失败就抛错,由上层重建相机。
         视场和常驻配置相同 (都是全传感器),只是像素多 4 倍。
         """
-        if self._full_cfg is None:
-            self._full_cfg = self._cam.create_still_configuration(
-                main={"size": FULL_SIZE, "format": "RGB888"},
-                raw={"size": FULL_SIZE},
-                buffer_count=1,
-            )
-        self._cam.stop()
-        try:
-            self._cam.configure(self._full_cfg)
-            self._cam.start()
-            for _ in range(FULL_SKIP_FRAMES):
-                self._cam.capture_metadata()
-            return np.ascontiguousarray(self._cam.capture_array("main"))  # RGB888 = [B,G,R]
-        finally:
-            self._cam.stop()
-            self._cam.configure(self._cfg)
-            self._cam.start()
+        def grab(md):
+            frame, self.last_metadata = self._grab_main(md)
+            return frame
+        return self._in_full_mode(grab)
+
+    def capture_raw_dng(self, path: str) -> dict:
+        """12MP 拍一张,把传感器原始数据 (Bayer,未经 ISP) 存成 DNG。返回这帧的元数据。
+
+        需要 Pi 上的 picamera2 带 DNG 支持 (python3-pidng);不支持时抛错,接口层报 501。
+        """
+        def grab(md):
+            req = self._cam.capture_request()
+            try:
+                req.save_dng(path)
+                self.last_metadata = dict(req.get_metadata() or {})
+                return self.last_metadata
+            finally:
+                req.release()
+        return self._in_full_mode(grab)
 
     def _max_crop(self) -> tuple[int, int, int, int]:
         """有效裁剪范围 (x_off, y_off, w, h);用 ScalerCropMaximum,回退到全阵列。"""
@@ -218,8 +400,12 @@ class PiCameraBackend(_Backend):
             _log(f"[beat] lock_exposure failed: {e!r}")
 
     def unlock_exposure(self) -> None:
+        """跳动检测结束:回到用户设定的曝光模式 (固定曝光时不能变回自动)。"""
         try:
-            self._cam.set_controls({"AeEnable": True, "AwbEnable": True})
+            if self._custom_exposure():
+                self._apply_exposure(video=True)
+            else:
+                self._cam.set_controls({"AeEnable": True, "AwbEnable": True})
         except Exception as e:  # noqa: BLE001
             _log(f"[beat] unlock_exposure failed: {e!r}")
 
@@ -312,7 +498,22 @@ class MockCamera(_Backend):
         return frame
 
     def capture_full(self) -> np.ndarray:
-        return self.capture_array(preview=False)  # 合成图本来就是全分辨率
+        frame = self.capture_array(preview=False)  # 合成图本来就是全分辨率
+        e = self.exposure
+        fixed = e["mode"] == "fixed"
+        self.last_metadata = {
+            "ExposureTime": e["exposure_us"] if fixed else 10000,
+            "AnalogueGain": e["gain"] if fixed else 1.0,
+            "ColourGains": tuple(e["colour_gains"]) if fixed and e.get("colour_gains") else (1.8, 1.6),
+            "ColourTemperature": 5000,
+        }
+        return frame
+
+    def capture_raw_dng(self, path: str) -> dict:
+        raise NotImplementedError("mock camera has no raw sensor data")
+
+    def set_exposure(self, settings: dict) -> None:
+        self.exposure = normalize_exposure(settings)
 
     def close(self) -> None:  # pragma: no cover - 无资源可释放
         pass
@@ -375,6 +576,7 @@ class CameraController:
                 self._fails += 1
                 if not self.is_mock and self._fails >= 3:
                     _log(f"[camera] 连续 {self._fails} 次抓取失败,重建相机后端自愈…")
+                    exp = getattr(self._backend, "exposure", AUTO_EXPOSURE)
                     try:
                         self._backend.close()
                     except Exception:
@@ -384,6 +586,7 @@ class CameraController:
                     # 重建失败就继续报错,交给看门狗 / systemd 重启服务。
                     try:
                         self._backend = PiCameraBackend()
+                        self._restore_exposure(exp)
                     except Exception as exc:
                         _log(f"[camera] 重建真相机失败 ({exc.__class__.__name__}),继续报错等待重启")
                     self._fails = 0
@@ -403,15 +606,87 @@ class CameraController:
             except Exception:
                 if not self.is_mock:
                     _log("[camera] 12MP 拍摄失败,重建相机后端…")
+                    exp = getattr(self._backend, "exposure", AUTO_EXPOSURE)
                     try:
                         self._backend.close()
                     except Exception:
                         pass
                     try:
                         self._backend = PiCameraBackend()
+                        self._restore_exposure(exp)
                     except Exception as exc:
                         _log(f"[camera] 重建真相机失败 ({exc.__class__.__name__}),继续报错等待重启")
                 raise
+            finally:
+                self.roi_active = False
+
+    # ── 曝光设置 ──
+    def _restore_exposure(self, exp: dict) -> None:
+        """重建相机后把用户的曝光设置带过去 (新后端默认是全自动)。失败只记日志。"""
+        if exp and exp != AUTO_EXPOSURE:
+            try:
+                self._backend.set_exposure(exp)
+            except Exception as e:  # noqa: BLE001
+                _log(f"[camera] 重建后恢复曝光设置失败 ({e!r})")
+
+    @property
+    def exposure(self) -> dict:
+        return dict(getattr(self._backend, "exposure", AUTO_EXPOSURE))
+
+    @property
+    def last_capture(self) -> dict:
+        """最近一次静帧 (3MP main / 12MP) 的曝光、增益、白平衡等,写进拍摄记录用。"""
+        return summarize_metadata(getattr(self._backend, "last_metadata", {}), self.exposure)
+
+    def set_exposure(self, settings: dict) -> dict:
+        """设置曝光模式;不合法抛 ValueError。返回规范化后的设置。"""
+        s = normalize_exposure(settings)
+        with self._lock:
+            self._backend.set_exposure(s)
+        return dict(s)
+
+    def meter_and_lock(self, exposure_multiple_us: int | None = None, settle_frames: int = 15) -> dict:
+        """先用自动曝光/白平衡测一次光 (拍一张 12MP),再把测到的值固定下来。
+
+        降噪/锐化设置保持不变。返回新的 (固定) 设置;出错时恢复原设置再抛错。
+        """
+        with self._lock:
+            prev = dict(self._backend.exposure)
+            try:
+                self._backend.set_exposure({"mode": "auto", "denoise": prev.get("denoise", "auto"),
+                                            "sharpness": prev.get("sharpness")})
+                for _ in range(settle_frames):        # 让自动曝光/白平衡收敛
+                    self._backend.capture_array(preview=True)
+                self._backend.capture_full()
+                md = self._backend.last_metadata or {}
+                if "ExposureTime" not in md or "AnalogueGain" not in md:
+                    raise RuntimeError("camera returned no exposure metadata")
+                s = normalize_exposure({
+                    "mode": "fixed",
+                    "exposure_us": md["ExposureTime"],
+                    "gain": min(16.0, max(1.0, float(md["AnalogueGain"]))),
+                    "colour_gains": list(md["ColourGains"]) if md.get("ColourGains") else None,
+                    "exposure_multiple_us": exposure_multiple_us,
+                    "denoise": prev.get("denoise", "auto"),
+                    "sharpness": prev.get("sharpness"),
+                })
+                self._backend.set_exposure(s)
+                return dict(s)
+            except Exception:
+                try:
+                    self._backend.set_exposure(prev)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+            finally:
+                self.roi_active = False
+
+    def capture_raw_dng(self, path: str) -> dict:
+        """12MP 原始 Bayer 数据存成 DNG (不经 ISP)。返回这帧的精简元数据。"""
+        with self._lock:
+            try:
+                self._backend.capture_raw_dng(path)
+                return self.last_capture
             finally:
                 self.roi_active = False
 

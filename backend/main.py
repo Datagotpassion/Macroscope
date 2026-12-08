@@ -14,8 +14,11 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+import os
+import tempfile
+
 import cv2
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -27,7 +30,7 @@ from align import AlignError, Aligner
 from camera import CameraController, _log
 from platefind import FORMATS as PLATE_FORMATS, PlateFinder
 from scan import ScanError, Shooter
-from image_store import ImageStore
+from image_store import BASE_DIR, ImageStore
 from plate_detector import PlateDetector
 from scheduler import Scheduler
 from stage import StageController, StageError
@@ -40,7 +43,8 @@ app.add_middleware(
     allow_origins=["*"],
     allow_methods=["*"],
     allow_headers=["*"],
-    expose_headers=["X-Camera", "X-Shot"],  # 跨域 (Electron 渲染层) 读得到相机类型 / 拍摄信息
+    # 跨域 (Electron 渲染层) 读得到相机类型 / 拍摄信息 / 曝光参数
+    expose_headers=["X-Camera", "X-Shot", "X-Capture"],
 )
 
 camera = CameraController()
@@ -51,6 +55,26 @@ stage = StageController()
 aligner = Aligner(camera, stage)
 finder = PlateFinder(aligner)
 shooter = Shooter(camera, stage, aligner)
+
+# 曝光设置存在 Pi 上,服务重启后照旧 (定时拍摄跨天跑,中途重启不能悄悄变回自动曝光)
+EXPOSURE_FILE = Path(BASE_DIR) / "camera_exposure.json"
+
+
+def _load_exposure() -> None:
+    try:
+        if EXPOSURE_FILE.exists():
+            camera.set_exposure(json.loads(EXPOSURE_FILE.read_text(encoding="utf-8")))
+            _log(f"[camera] exposure settings loaded: {camera.exposure}")
+    except Exception as e:  # noqa: BLE001 —— 设置文件坏了不能让服务起不来
+        _log(f"[camera] exposure settings not loaded ({e!r}), using auto")
+
+
+def _save_exposure(settings: dict) -> None:
+    EXPOSURE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    EXPOSURE_FILE.write_text(json.dumps(settings, indent=2), encoding="utf-8")
+
+
+_load_exposure()
 
 # 实时预览参数。PREVIEW_FPS 设得很高 = 实际不限速,跑多快取决于相机/编码/网络。
 PREVIEW_FPS = 120
@@ -72,6 +96,7 @@ async def status():
     """系统状态:相机类型 + 运行中的定时任务。"""
     return {
         "camera": "mock" if camera.is_mock else "picamera2",
+        "exposure": camera.exposure,
         "jobs": scheduler.list_jobs(),
         "time": datetime.now().isoformat(),
     }
@@ -120,10 +145,13 @@ async def get_plate_image(annotate: bool = False, fresh: bool = False, full: boo
     还没保存的那一帧 (手动保存读的是缓存帧)。
     """
     kind = camera.kind
+    capture = None   # 新拍的帧才有自己的曝光参数
     if full:
         image = await asyncio.to_thread(camera.capture_full)
+        capture = camera.last_capture
     elif fresh or store.latest_frame is None:
         image = await asyncio.to_thread(camera.capture_array)
+        capture = camera.last_capture
         if buffer:
             store.buffer_frame(image, meta={"camera": kind})
     else:
@@ -138,7 +166,85 @@ async def get_plate_image(annotate: bool = False, fresh: bool = False, full: boo
         image = await asyncio.to_thread(detector.annotate, image, wells)
     jpeg = await asyncio.to_thread(_encode_jpeg, image)
     # X-Camera: 让 timelapse / 看门狗分辨这帧是不是真相机拍的 (mock = 假数据)
-    return Response(content=jpeg, media_type="image/jpeg", headers={"X-Camera": kind})
+    headers = {"X-Camera": kind}
+    if capture:  # X-Capture: 这一帧的曝光时间、增益、白平衡增益等 (JSON)
+        headers["X-Capture"] = json.dumps(capture, separators=(",", ":"))
+    return Response(content=jpeg, media_type="image/jpeg", headers=headers)
+
+
+@app.get("/api/plate/raw")
+async def get_plate_raw():
+    """拍一张 12MP 原始 Bayer 数据 (DNG,不经 ISP 的降噪/锐化/色彩处理),供定量比较。
+
+    曝光按当前设置 (固定曝光时用固定值)。这台 Pi 的 picamera2 不支持 DNG 时返回 501。
+    """
+    _require_real_camera()
+    fd, path = tempfile.mkstemp(suffix=".dng")
+    os.close(fd)
+    try:
+        try:
+            capture = await asyncio.to_thread(camera.capture_raw_dng, path)
+        except (ImportError, AttributeError, NotImplementedError) as e:
+            raise HTTPException(501, f"raw (DNG) capture not supported on this camera: {e!r}")
+        except Exception as e:  # noqa: BLE001 —— 例如 DNG 写入不支持这种原始格式;相机已切回常驻配置
+            _log(f"[camera] raw capture failed: {e!r}")
+            raise HTTPException(500, f"raw (DNG) capture failed: {e!r}")
+        data = Path(path).read_bytes()
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+    name = datetime.now().strftime("raw_%Y-%m-%d_%H-%M-%S.dng")
+    return Response(content=data, media_type="image/x-adobe-dng", headers={
+        "X-Camera": camera.kind,
+        "X-Capture": json.dumps(capture, separators=(",", ":")),
+        "Content-Disposition": f'attachment; filename="{name}"',
+    })
+
+
+# ── 曝光 / 白平衡 ──
+
+
+@app.get("/api/camera/exposure")
+async def get_exposure():
+    """当前曝光设置 + 最近一次静帧实际用的曝光参数。"""
+    return {"settings": camera.exposure, "last_capture": camera.last_capture}
+
+
+@app.post("/api/camera/exposure")
+async def set_exposure(settings: dict = Body(...)):
+    """设置曝光。body (JSON):
+      {"mode": "auto"} —— 自动曝光和白平衡 (默认);
+      {"mode": "fixed", "exposure_us": 20000, "gain": 1.0, "colour_gains": [2.1, 1.7]}
+        —— 固定曝光;colour_gains 省略或 null = 白平衡仍自动;
+      可选 "exposure_multiple_us": 1000 —— 曝光取它的整数倍 (等于 LED 板帧周期时没有卷帘条纹);
+      可选 "denoise": "auto"|"off"|"fast"|"high_quality", "sharpness": 0..16 (1 = 默认,null = 默认)。
+    设置存在 Pi 上,重启后仍然有效。
+    """
+    try:
+        s = await asyncio.to_thread(camera.set_exposure, settings)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _save_exposure(s)
+    _log(f"[camera] exposure set: {s}")
+    return {"settings": s}
+
+
+@app.post("/api/camera/exposure/lock")
+async def lock_exposure_now(exposure_multiple_us: int | None = None):
+    """用自动曝光/白平衡对当前画面测一次光 (拍一张 12MP),然后把测到的值固定下来。
+
+    开始延时拍摄前,把灯和板子放好、调到要拍的位置,点一次即可。降噪/锐化设置不变。
+    """
+    _require_real_camera()
+    try:
+        s = await asyncio.to_thread(camera.meter_and_lock, exposure_multiple_us)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    _save_exposure(s)
+    _log(f"[camera] exposure locked: {s}")
+    return {"settings": s, "last_capture": camera.last_capture}
 
 
 @app.get("/api/well/{label}/image")

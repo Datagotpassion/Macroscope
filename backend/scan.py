@@ -446,6 +446,9 @@ class Shooter:
         img = self.camera.capture_full() if full_res else self.camera.capture_array(preview=False)
         info["size"] = [int(img.shape[1]), int(img.shape[0])]
         info["capture_s"] = round(time.monotonic() - t0, 2)
+        cap = getattr(self.camera, "last_capture", None)   # 曝光时间、增益、白平衡 (写进拍摄记录)
+        if isinstance(cap, dict) and cap:
+            info["capture"] = cap
         bright = float(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY).mean())
         info["brightness"] = round(bright, 1)
         if bright < MIN_BRIGHTNESS:

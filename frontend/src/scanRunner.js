@@ -38,7 +38,7 @@ export const fileStamp = (d = new Date()) =>
 export const safeName = (parts, ext = ".jpg") =>
   parts.filter(Boolean).join(" - ").replace(/[<>:"/\\|?*\n\r]/g, "").trim() + ext;
 // 扫描记录的文件名后缀 (列变了就升版本,免得追加到旧文件里列对不上)
-export const SCAN_LOG_SUFFIX = "scan log v3";
+export const SCAN_LOG_SUFFIX = "scan log v4";
 
 // 最终照片 12MP (4056x3040,Pi 端临时切相机模式) 还是 3MP (2028x1520)。记在本机,默认 12MP。
 const FULL_RES_KEY = "platescope_scan_12mp";
@@ -112,7 +112,7 @@ function localIso(d = new Date()) {
 const LOG_HEADER =
   "scan_id,time_utc,time_local,plate,block,ok,file,x,y,align_dx,align_dy,realigned,residual_mm," +
   "position,identity,corner,z_pred,z,focus,focus_basis,af_gain,content_wells,sharp,af_curve," +
-  "unverified,analysis_ready,issues,error";
+  "unverified,analysis_ready,issues,error,exposure_mode,exposure_us,gain,colour_gains";
 const csv = (v) => {
   if (v == null) return "";
   const s = String(v);
@@ -156,6 +156,10 @@ async function logRow(log, r) {
     flag(v.analysisReady),
     (v.issues || []).join(" | "),
     r.error,
+    i.capture?.exposure_mode,
+    i.capture?.exposure_us,
+    i.capture?.gain,
+    (i.capture?.colour_gains || []).join(" "),
   ];
   try {
     await appendCsvRow(log.name, LOG_HEADER, row.map(csv).join(","));

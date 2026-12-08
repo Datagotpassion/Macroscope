@@ -37,6 +37,31 @@ export async function getStatus() {
   return r.json();
 }
 
+// 曝光设置 (Pi 端保存,重启后照旧)。settings: {mode:"auto"} 或 {mode:"fixed", exposure_us, gain, colour_gains}
+export async function getExposure() {
+  const r = await fetch(u("/api/camera/exposure"));
+  if (!r.ok) throw new Error(`exposure unavailable (HTTP ${r.status})`);
+  return r.json();
+}
+
+export async function setExposure(settings) {
+  const r = await fetch(u("/api/camera/exposure"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(settings),
+  });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+  return r.json();
+}
+
+// 自动测一次光 (拍一张 12MP) 再把曝光和白平衡固定下来
+export async function lockExposure(multipleUs) {
+  const qs = multipleUs ? `?exposure_multiple_us=${multipleUs}` : "";
+  const r = await fetch(u(`/api/camera/exposure/lock${qs}`), { method: "POST" });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || `HTTP ${r.status}`);
+  return r.json();
+}
+
 export async function capture() {
   const r = await fetch(u("/api/capture"));
   if (!r.ok) throw new Error("capture failed");

@@ -62,6 +62,10 @@ export default function Settings({ status, onReconnect }) {
   );
 }
 
+// LED 灯板固件开机就固定 1000 µs 帧周期;锁定的曝光取它的整数倍,照片上就没有卷帘条纹
+// (实测 2026-12-08:非整数倍 0.5–0.7 灰度级的条纹,整数倍时降到噪声水平)。
+const LED_PERIOD_US = 1000;
+
 // 曝光:显示当前模式;「测光并锁定」= 自动测一次光再固定 (延时拍摄前用);可关掉 ISP 降噪/锐化。
 function ExposureRow({ t }) {
   const [info, setInfo] = React.useState(null); // {settings, last_capture} | {error}
@@ -106,7 +110,7 @@ function ExposureRow({ t }) {
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <button
           disabled={busy}
-          onClick={() => run(() => lockExposure())}
+          onClick={() => run(() => lockExposure(LED_PERIOD_US))}
           className="rounded bg-blue-600 px-2 py-1 hover:bg-blue-500 disabled:opacity-50"
           title={t("exposureHint")}
         >

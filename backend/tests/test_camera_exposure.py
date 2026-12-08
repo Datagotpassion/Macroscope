@@ -80,6 +80,13 @@ def test_controls_denoise_off_and_sharpness():
     assert opt == {"NoiseReductionMode": 0, "Sharpness": 0.0}
 
 
+def test_still_mode_always_resets_sharpness_to_default():
+    # 实机:Sharpness 不随 configure 复位,不下发就沿用上次的值
+    s = normalize_exposure({"mode": "fixed", "exposure_us": 20000, "gain": 1.0})
+    _, opt = exposure_controls(s, video=False)
+    assert opt == {"Sharpness": 1.0}   # 降噪由静帧配置自己的默认 (high_quality) 复位
+
+
 def test_summarize_metadata():
     md = {"ExposureTime": 12345, "AnalogueGain": 1.23456, "DigitalGain": 1.0, "ColourGains": (2.1234, 1.6789),
           "ColourTemperature": 4500, "Lux": 321.04, "FrameDuration": 33333, "SensorTimestamp": 99}

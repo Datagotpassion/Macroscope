@@ -139,10 +139,9 @@ def exposure_controls(s: dict, video: bool = True) -> tuple[dict, dict]:
         opt["NoiseReductionMode"] = DENOISE_MODES[s["denoise"]]
     elif video:
         opt["NoiseReductionMode"] = DENOISE_MODES["fast"]
-    if s.get("sharpness") is not None:
-        opt["Sharpness"] = float(s["sharpness"])
-    elif video:
-        opt["Sharpness"] = 1.0
+    # Sharpness 不在任何配置的默认控件里,不显式下发就沿用上一次设的值 (实测 2026-12-08:
+    # 设过 16 再改回默认,12MP 照片仍是 16)。所以两种配置都总是下发,默认 1.0。
+    opt["Sharpness"] = float(s["sharpness"]) if s.get("sharpness") is not None else 1.0
     return core, opt
 
 

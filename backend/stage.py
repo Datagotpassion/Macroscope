@@ -1,7 +1,8 @@
 """运动平台控制 (通过 Moonraker / Klipper).
 
 PlateScope 通过 Moonraker 的 HTTP API 驱动 CoreXY + Z 平台:
-相机装在 XY 上 (移动视野),载物台/板装在 Z 上 (对焦)。
+相机装在 XY 上 (移动视野);Z 是相机托架上的小电动滑台,带着相机和镜头升降对焦
+(Z 越大相机越往下、离板子越远)。Z 没有限位、永不回零,位置由 Klipper 记住 (见 home)。
 本模块是一个很薄的客户端 —— 往 Moonraker POST G-code,读取 Klipper 的
 toolhead 状态。
 
@@ -67,7 +68,12 @@ class StageController:
             return False
 
     def status(self) -> dict:
-        """Klippy 状态 + 当前坐标 + 已 home 的轴 + 行程上限。永不抛异常。"""
+        """Klippy 状态 + 当前坐标 + 已 home 的轴 + 行程上限 + Z 记住的位置。永不抛异常。
+
+        z_saved:printer.cfg 里 [save_variables] 记的相机 Z 滑台位置
+        {"z": mm, "state": 0 不知道 / 1 可信 / 2 Z 正在动 (这时断电就不可信)};
+        Klipper 没配 save_variables (旧配置) 时为 None。
+        """
         try:
             info = self._get("/printer/info")
         except Exception as e:  # noqa: BLE001 — 网络/连接问题都视为未连接
@@ -79,9 +85,12 @@ class StageController:
             q = self._get(
                 "/printer/objects/query?"
                 "toolhead=position,homed_axes,axis_maximum,axis_minimum"
+                "&save_variables=variables"   # 没有这个对象时 Klipper 直接忽略
             )
-            th = q["result"]["status"].get("toolhead", {})
+            status = q["result"]["status"]
+            th = status.get("toolhead", {})
             pos = th.get("position") or [0.0, 0.0, 0.0, 0.0]
+            sv = (status.get("save_variables") or {}).get("variables")
             result.update(
                 {
                     "homed": th.get("homed_axes", ""),
@@ -92,6 +101,10 @@ class StageController:
                     },
                     "axis_maximum": th.get("axis_maximum"),
                     "axis_minimum": th.get("axis_minimum"),
+                    "z_saved": None if sv is None else {
+                        "z": sv.get("camera_z"),
+                        "state": int(sv.get("z_state") or 0),
+                    },
                 }
             )
         except Exception as e:  # noqa: BLE001 — 已连接但查询失败 (例如正在启动)
@@ -143,11 +156,16 @@ class StageController:
         self.send("G90\nG1 " + " ".join(parts) + f" F{feed}")
 
     def force_position(self, x=None, y=None, z=None) -> None:
-        """未 home 也能动:用 SET_KINEMATIC_POSITION 把当前物理位置「声明」为给定坐标
-        并将这些轴标记为已 home,之后普通的协调移动 (G1) 就能用 —— CoreXY 也走直线,
-        不是单电机的斜向。不给某轴时默认取该轴量程中点,让两个方向都留出余量。
+        """未 home 也能动:把当前物理位置「声明」为给定坐标并将各轴标记为已 home,
+        之后普通的协调移动 (G1) 就能用 —— CoreXY 也走直线,不是单电机的斜向。
+        X/Y 不给时默认取量程中点,让两个方向都留出余量。
 
-        注意:这只是「假装已 home」,坐标是人为设定的,软限位据此判断;真正要精确
+        Z (相机滑台,永不回零) 不给时不乱设:交给 printer.cfg 的 _DECLARE_POSITION,
+        它沿用 Z 已知的位置 (已 home 时的当前值,或 variables.cfg 里记住的可信值);
+        都不知道时才假定 50 并标成「不知道」,这个假定值不会被记住,下次 G28 会要求
+        先手动居中 + Z_SET_CENTER。给了 z 就当作用户确认的真实位置记下来。
+
+        注意:X/Y 只是「假装已 home」,坐标是人为设定的,软限位据此判断;真正要精确
         坐标仍需 G28。用途:home 之前/失败时手动挪一挪、从卡死里把台子挪开。
         救援之后要真正回零 (并重新核验板角) 再巡扫。
 
@@ -168,11 +186,15 @@ class StageController:
 
         x = mid(0) if x is None else x
         y = mid(1) if y is None else y
-        z = mid(2) if z is None else z
-        self.send(f"SET_KINEMATIC_POSITION X={x} Y={y} Z={z}")
+        self.send(f"_DECLARE_POSITION X={x} Y={y}" + ("" if z is None else f" Z={z}"))
 
     def home(self, axes: str = "XYZ") -> None:
-        """回零 (sensorless XY homing 在 printer.cfg 里配)。axes 例如 'XY' / 'Z'。"""
+        """回零 (sensorless XY homing 在 printer.cfg 里配)。axes 例如 'XY' / 'Z'。
+
+        Z 是相机滑台,没有限位、永不真的回零:G28 Z 被 printer.cfg 的 homing_override
+        接走 —— XY 回零后,Z 取 variables.cfg 里记住的位置,滑台不动。位置不可信时
+        Klipper 报错,提示手动把滑台拧到中间再执行 Z_SET_CENTER。
+        """
         letters = " ".join(a for a in "XYZ" if a in axes.upper())
         self.send(("G28 " + letters).strip(), timeout=MOTION_TIMEOUT)
 

@@ -22,6 +22,7 @@ class Recorder(StageController):
             "axis_minimum": [0, 0, 0, 0], "axis_maximum": [325, 230, 15, 0],
         }
         self.connected = connected
+        self.save_variables = None  # 旧配置:Klipper 里没有 [save_variables]
 
     def _request(self, path, method, timeout=stage_mod._TIMEOUT):
         self.calls.append((path, method, timeout))
@@ -30,7 +31,10 @@ class Recorder(StageController):
         if path.startswith("/printer/info"):
             return {"result": {"state": "ready"}}
         if path.startswith("/printer/objects/query"):
-            return {"result": {"status": {"toolhead": self.toolhead}}}
+            status = {"toolhead": self.toolhead}
+            if self.save_variables is not None:
+                status["save_variables"] = {"variables": self.save_variables}
+            return {"result": {"status": status}}
         return {"result": "ok"}
 
     def gcode_timeouts(self):
@@ -55,11 +59,35 @@ def test_ordinary_gcode_and_status_keep_short_timeouts():
     assert all(t == stage_mod._TIMEOUT for p, _, t in st.calls if not p.startswith("/printer/gcode"))
 
 
-def test_force_position_uses_the_middle_of_the_real_travel():
+def _scripts(st):
+    from urllib.parse import unquote
+    return [unquote(p.split("script=", 1)[1]) for p, _, _ in st.calls if "script=" in p]
+
+
+def test_force_position_uses_the_middle_of_the_real_xy_travel_and_leaves_z_to_klipper():
+    # Z 是永不回零的相机滑台:不给 z 时不乱设 (旧代码设成量程中点,会把记住的位置冲掉),
+    # 交给 printer.cfg 的 _DECLARE_POSITION 沿用 Klipper 记住的 Z
     st = Recorder()
     st.force_position()
-    script = [p for p, _, _ in st.calls if "SET_KINEMATIC_POSITION" in p][0]
-    assert "Z%3D7.5" in script  # 15 / 2,不是旧兜底值的 30
+    assert _scripts(st) == ["_DECLARE_POSITION X=162.5 Y=115.0"]
+
+
+def test_force_position_passes_an_explicit_z():
+    st = Recorder()
+    st.force_position(x=10, y=20, z=47.5)
+    assert _scripts(st) == ["_DECLARE_POSITION X=10 Y=20 Z=47.5"]
+
+
+def test_status_reports_the_saved_camera_z():
+    st = Recorder()
+    st.save_variables = {"camera_z": 55.5, "z_state": 1}
+    assert st.status()["z_saved"] == {"z": 55.5, "state": 1}
+    assert "save_variables=variables" in [p for p, _, _ in st.calls if "objects/query" in p][0]
+
+
+def test_status_without_save_variables_has_no_saved_z():
+    # 旧 printer.cfg 没有 [save_variables]:Klipper 忽略这个对象,z_saved = None
+    assert Recorder().status()["z_saved"] is None
 
 
 @pytest.mark.parametrize("toolhead", [
@@ -70,7 +98,7 @@ def test_force_position_refuses_when_travel_limits_are_unknown(toolhead):
     st = Recorder(toolhead=toolhead)
     with pytest.raises(StageError, match="axis limits unknown"):
         st.force_position()
-    assert not [p for p, _, _ in st.calls if "SET_KINEMATIC_POSITION" in p]
+    assert not [p for p, _, _ in st.calls if "_DECLARE_POSITION" in p]
 
 
 def test_force_position_refuses_when_offline():

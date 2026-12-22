@@ -439,8 +439,9 @@ async def stage_force_position(
     y: float | None = None,
     z: float | None = None,
 ):
-    """不 home 也能动:SET_KINEMATIC_POSITION 假定当前位置为给定坐标 (默认量程中点)
-    并标记为已 home,之后普通 jog/前往即可用 (CoreXY 正确)。仅用于手动挪台/救援。"""
+    """不 home 也能动:假定当前位置为给定坐标 (X/Y 默认量程中点;Z 不给时沿用 Klipper
+    记住的位置,见 stage.force_position) 并标记为已 home,之后普通 jog/前往即可用
+    (CoreXY 正确)。仅用于手动挪台/救援。"""
     try:
         await asyncio.to_thread(stage.force_position, x, y, z)
     except StageError as e:
@@ -627,7 +628,7 @@ async def plate_find(fmt: int = 96):
 @app.post("/api/scan/preflight")
 async def scan_preflight(home: bool = True):
     """开拍前自检:相机是真相机、Klipper 就绪、已标定、画面不黑;没回零就回零
-    (Z 只在「走完全程没触发」时重试一次)。"""
+    (Z 是相机滑台,「回零」只是取回记住的位置,滑台不动;位置不可信时报错)。"""
     return await _motion(shooter.preflight, home)
 
 

@@ -173,7 +173,7 @@ const translations = {
     stageHomeZ: "回零 Z",
     stageForce: "强制可动 (免回零)",
     stageForceHint:
-      "不回零直接解锁移动:把当前位置当作量程中点并标记已回零,之后 jog/前往即可用 (CoreXY 走直线)。坐标是假定的,精确定位仍需回零。用于回零前/失败时手动挪台。",
+      "不回零直接解锁移动:把当前 XY 当作量程中点并标记已回零,之后 jog/前往即可用 (CoreXY 走直线)。Z 沿用记住的位置;Z 位置不知道时先假定 50,拍摄前要手动居中并执行 Z_SET_CENTER。XY 坐标是假定的,精确定位仍需回零。用于回零前/失败时手动挪台。",
     stageEstop: "急停",
     stageRestart: "复位固件",
     stageHomeHint: "尚未回零 —— 未回零时 Klipper 会拒绝坐标移动。先点回零 (或急停后复位固件)。",
@@ -370,7 +370,7 @@ const translations = {
     stageHomeZ: "Home Z",
     stageForce: "Force move (no home)",
     stageForceHint:
-      "Unlock motion without homing: treats the current spot as mid-range and marks the axes homed, so jog/go-to work (CoreXY stays straight). Coordinates are assumed — real homing is still needed for accurate positions. For nudging the stage before/without a home.",
+      "Unlock motion without homing: treats the current XY spot as mid-range and marks the axes homed, so jog/go-to work (CoreXY stays straight). Z keeps its remembered position; if Z is unknown it is assumed to be 50 and must be centred by hand (then Z_SET_CENTER) before scanning. XY coordinates are assumed — real homing is still needed for accurate positions. For nudging the stage before/without a home.",
     stageEstop: "E-STOP",
     stageRestart: "Restart FW",
     stageHomeHint:

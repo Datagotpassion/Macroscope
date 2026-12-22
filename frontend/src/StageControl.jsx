@@ -25,7 +25,7 @@ function loadPositions() {
 }
 
 // 运动平台手动控制:连接/坐标 + XY/Z 步进 + 绝对前往 + 已存位置(示教) + 回零 + 急停。
-// CoreXY 移动相机,Z 移动板(对焦)。未 home 时 Klipper 会拒绝坐标移动,错误会显示出来。
+// CoreXY 移动相机,Z 是相机托架上的滑台 (对焦,Z 越大相机越往下)。未 home 时 Klipper 会拒绝坐标移动,错误会显示出来。
 // 已存位置只记录 XY(相机在板上的位置),是后续「逐孔扫描」的孔位表基础。
 export default function StageControl({ roi }) {
   const { t } = useI18n();

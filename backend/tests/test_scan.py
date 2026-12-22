@@ -22,30 +22,37 @@ scan.Z_SETTLE_S = 0.0
 
 
 class Stage3(FakeStage):
-    """FakeStage + Z 轴、回零、行程上限。z_home_fails:Z 回零前几次报「没触发」(板子太高)。"""
+    """FakeStage + Z 轴、回零、行程上下限。
 
-    def __init__(self, x=120.0, y=90.0, z=0.0, homed="xyz", zmax=15.0, z_home_fails=0, **kw):
+    Z 是相机滑台,G28 Z 只取回 Klipper 记住的位置:z_state 0 = 不知道 (Klipper 拒绝),
+    1 = 可信;None = 旧配置,status 里没有 z_saved。
+    """
+
+    def __init__(self, x=120.0, y=90.0, z=0.0, homed="xyz", zmin=0.0, zmax=15.0, z_state=1, **kw):
         super().__init__(x, y, **kw)
-        self.z, self.homed, self.zmax, self.z_home_fails = z, homed, zmax, z_home_fails
+        self.z, self.homed, self.zmin, self.zmax, self.z_state = z, homed, zmin, zmax, z_state
         self.homes = []
 
     def status(self):
         st = super().status()
-        st.update(homed=self.homed, state="ready", axis_maximum=[325.0, 230.0, self.zmax, 0.0])
+        st.update(homed=self.homed, state="ready", axis_minimum=[0.0, 0.0, self.zmin, 0.0],
+                  axis_maximum=[325.0, 230.0, self.zmax, 0.0])
+        if self.z_state is not None:
+            st["z_saved"] = {"z": self.z, "state": self.z_state}
         st["position"]["z"] = self.z
         return st
 
     def move(self, x=None, y=None, z=None, feed=0):
         super().move(x=x, y=y, feed=feed)
         if z is not None:
-            assert -1e-9 <= z <= self.zmax + 1e-9, f"Z {z} out of range"
+            assert self.zmin - 1e-9 <= z <= self.zmax + 1e-9, f"Z {z} out of range"
             self.z = z
 
     def home(self, axes):
         self.homes.append(axes)
-        if "Z" in axes.upper() and self.z_home_fails > 0:
-            self.z_home_fails -= 1
-            raise RuntimeError("No trigger on stepper_z after full movement")
+        if "Z" in axes.upper() and self.z_state == 0:
+            raise RuntimeError("Camera Z position unknown (never set, or the power went off while "
+                               "Z was moving). Turn the Z stage by hand to the middle ...")
         for a in axes.lower():
             if a in "xyz" and a not in self.homed:
                 self.homed += a
@@ -79,7 +86,7 @@ class FocusCamera:
 
 
 def make(tmp_path, start=(120.0, 90.0), well0=(118.4, 91.7), z_focus=10.2, **kw):
-    stage = Stage3(*start, z=z_focus, **{k: v for k, v in kw.items() if k in ("homed", "z_home_fails")})
+    stage = Stage3(*start, z=z_focus, **{k: v for k, v in kw.items() if k in ("homed", "zmin", "z_state")})
     M = camera_matrix(px_per_mm=16.4, rot_deg=0.0, mirrored=False)
     cam = FocusCamera(stage, M, well0, z_focus=z_focus,
                       **{k: v for k, v in kw.items() if k in ("content", "dark")})
@@ -205,12 +212,44 @@ def test_shoot_corrects_a_misplaced_block(tmp_path):
 
 # ── 自检 ──
 
-def test_preflight_homes_and_retries_z(tmp_path):
+def test_preflight_homes_xy_then_restores_z_once(tmp_path):
     sh, stage, cam, al = make(tmp_path)
-    stage.homed, stage.z_home_fails = "", 1  # 没回零,且板子高于一次回零行程
+    stage.homed = ""
     res = sh.preflight()
     assert res["ok"] and res["homed_now"] == ["XY", "Z"]
-    assert stage.homes == ["XY", "Z", "Z"]
+    assert stage.homes == ["XY", "Z"]  # 相机滑台不回零,不再有「没触发就再回一次」
+
+
+def test_preflight_reports_an_unknown_z_position_without_retrying(tmp_path):
+    sh, stage, cam, al = make(tmp_path)
+    stage.homed, stage.z_state = "xy", 0  # 第一次用 / Z 移动中断电
+    with pytest.raises(scan.ScanError, match="Z position not restored: Camera Z position unknown"):
+        sh.preflight()
+    assert stage.homes == ["Z"]
+
+
+def test_preflight_refuses_an_assumed_z_after_force_move(tmp_path):
+    # 「强制可动」在 Z 不知道时假定 Z=50 并标成已 home:不能拿这个猜的坐标去拍
+    sh, stage, cam, al = make(tmp_path)
+    stage.z_state = 0
+    with pytest.raises(scan.ScanError, match="Z_SET_CENTER"):
+        sh.preflight()
+    assert stage.homes == []
+
+
+def test_preflight_works_with_an_old_klipper_config_without_saved_z(tmp_path):
+    sh, stage, cam, al = make(tmp_path)
+    stage.z_state = None
+    assert sh.preflight()["ok"]
+
+
+def test_z_moves_stay_inside_the_stage_soft_limits(tmp_path):
+    # 相机滑台软限位 10–90:z_goto 和对焦窗口都夹在里面 (旧代码夹在 0,会让 Klipper 报越界)
+    sh, stage, cam, al = make(tmp_path, zmin=10.0, z_focus=10.2)
+    sh.z_goto(4.0)
+    assert stage.z == 10.0
+    af = sh.autofocus(10.5, 3.0, np.ones((H, W), bool), extend=False)
+    assert min(z for z, _ in af["curve"]) >= 10.0
 
 
 @pytest.mark.parametrize("problem,match", [
@@ -368,6 +407,6 @@ def test_preflight_does_not_retry_z_on_other_errors(tmp_path):
         raise RuntimeError("timed out")
 
     stage.home = broken_home
-    with pytest.raises(scan.ScanError, match="Z homing failed"):
+    with pytest.raises(scan.ScanError, match="Z position not restored: timed out"):
         sh.preflight()
-    assert stage.homes == ["Z"]  # 不是「没触发」就不重试
+    assert stage.homes == ["Z"]  # 不重试

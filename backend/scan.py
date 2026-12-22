@@ -6,6 +6,7 @@
 对焦 (实测 2026-11-23):
   - 板子有两个清晰平面:孔底 (类器官) 和孔口,相距约 9–10 mm。Z 越大板子离相机越远,
     孔底那个平面在较高的 Z。只在预测高度 ±range 里找峰,避开孔口。
+    (2026-12 换成相机 Z 滑台后,printer.cfg 让 +Z = 相机往下,仍然是「Z 越大离板子越远」。)
   - 只用「有内容的孔」里的清晰度 (空孔没东西可对焦;整幅画面的清晰度被孔壁主导)。
     整格都是空孔 → 没有对焦信号,直接用预测高度 (空孔也没有要拍的东西)。
   - 「模糊时才对焦」:给了上次这格的清晰度 ref_sharp,预测高度处 ≥ 80% 就不重新对焦。
@@ -218,19 +219,21 @@ class Shooter:
             self.stage.home("XY")
             did.append("XY")
         if home and "z" not in homed:
+            # Z 是相机滑台,不真的回零:G28 Z 只是取回 Klipper 记住的位置,滑台不动。
+            # 位置不可信 (第一次用 / Z 移动中断电) 时 Klipper 报错,原样带给用户 (不重试)。
             try:
                 self.stage.home("Z")
             except Exception as e:  # noqa: BLE001
-                # 只有「走完全程没触发」(板子高于一次回零行程) 才接着再回零一次;
-                # 通信超时等其他错误不能当成机械没触发,直接报出来。
-                if "no trigger" not in str(e).lower():
-                    raise ScanError(f"Z homing failed: {e}") from e
-                self.stage.home("Z")
+                raise ScanError(f"Z position not restored: {e}") from e
             did.append("Z")
         st = self.stage.status()
         homed = (st.get("homed") or "").lower()
         if not all(ax in homed for ax in "xyz"):
             raise ScanError(f"homing incomplete (homed: '{homed}')")
+        if (st.get("z_saved") or {}).get("state", 1) == 0:
+            # 「强制可动」在 Z 不可信时假定了 Z=50:这个坐标是猜的,不能拿来按对焦记忆拍
+            raise ScanError("Z position is only assumed (after Force move) — turn the Z stage by hand "
+                            "to the middle of its travel, run Z_SET_CENTER in the Fluidd console, then home")
         self.camera.clear_roi()
         bright = float(cv2.cvtColor(self.al.grab(), cv2.COLOR_BGR2GRAY).mean())
         if bright < MIN_BRIGHTNESS:
@@ -240,10 +243,17 @@ class Shooter:
 
     # ── 运动 ──
 
+    def _z_limits(self) -> tuple[float, float]:
+        """Klipper 报的 Z 软限位 (相机滑台 10–90);读不到时不夹 (Klipper 自己会拒绝越界)。"""
+        st = self.stage.status()
+        lo = (st.get("axis_minimum") or [None] * 3)[2]
+        hi = (st.get("axis_maximum") or [None] * 3)[2]
+        return (0.0 if lo is None else float(lo)), (1e9 if hi is None else float(hi))
+
     def z_goto(self, z: float) -> None:
-        zmax = (self.stage.status().get("axis_maximum") or [0, 0, 1e9])[2]
-        z = min(max(0.0, z), zmax)
-        self.stage.move(z=round(max(0.0, z - Z_APPROACH_MM), 3), feed=300)
+        zmin, zmax = self._z_limits()
+        z = min(max(zmin, z), zmax)
+        self.stage.move(z=round(max(zmin, z - Z_APPROACH_MM), 3), feed=300)
         self.stage.move(z=round(z, 3), feed=300)
         self.stage.wait_moves()
         time.sleep(Z_SETTLE_S)
@@ -259,8 +269,8 @@ class Shooter:
         窗口里没有这样的峰、且 extend 时,往高的那边再扩一个窗口 (一次)。板子已有对焦记忆时
         App 关掉扩展、缩小窗口,只在孔底平面附近找。找不到就用 z_pred。
         """
-        zmax = (self.stage.status().get("axis_maximum") or [0, 0, 1e9])[2]
-        lo, hi = max(0.0, z_pred - half_range), min(zmax, z_pred + half_range)
+        zmin, zmax = self._z_limits()
+        lo, hi = max(zmin, z_pred - half_range), min(zmax, z_pred + half_range)
         curve: dict[float, float] = {}
 
         def run(a: float, b: float) -> None:

@@ -47,7 +47,8 @@ FOCUS_COARSE_MM = 0.5     # 全行程粗扫步长 (清晰度峰宽约 ±1 mm,见
 FOCUS_FINE_MM = 0.1       # 粗扫峰附近细扫的步长
 FOCUS_FINE_HALF_MM = 0.6  # 细扫范围:粗扫峰 ± 这么多
 FOCUS_MIN_GAIN = 1.5      # 最清楚一帧 / 最糊一帧 的清晰度至少这么多,否则曲线是平的 = 没东西可对焦
-FOCUS_SUGGEST_Z = 9.0     # 焦点跑出行程时,建议把 Z 放在这里再拧镜头 (以前的孔底平面 8–10 mm)
+# 焦点跑出行程时,建议先把 Z 放到行程中间再拧镜头 (见 find_focus)。旧的板 Z 是固定的 9 mm;
+# 换成相机 Z 滑台 (10–90 mm) 后取 Klipper 报的软限位中点。
 Z_APPROACH_MM = 0.3       # Z 总是从下方接近目标 (丝杆回程间隙),和 scan.py 一致
 Z_FEED = 300              # mm/min
 Z_SETTLE_S = 0.2
@@ -242,6 +243,7 @@ class Aligner:
         返回 {z, gain, coarse, fine} (曲线是 [z, 清晰度] 列表,存进标定文件备查)。
         """
         lo, hi = self._z_travel()
+        suggest = round((lo + hi) / 2.0)
         n = int(math.floor((hi - lo) / FOCUS_COARSE_MM + 1e-9))
         coarse = self._z_sweep([lo + k * FOCUS_COARSE_MM for k in range(n + 1)], lo)
         pick = pick_focus(coarse)
@@ -249,14 +251,14 @@ class Aligner:
             raise AlignError(
                 f"no focus found between Z {lo:g} and {hi:g} mm (sharpness changes only "
                 f"{pick['gain']:.2f}×) — is the plate in view and lit? If it is, the lens focus "
-                f"may be far off: move Z to about {FOCUS_SUGGEST_Z:g} mm and turn the lens focus ring "
+                f"may be far off: move Z to about {suggest:g} mm and turn the lens focus ring "
                 "until the wells are sharp.")
         if pick["status"] in ("above", "below"):
             end = hi if pick["status"] == "above" else lo
             raise AlignError(
                 f"focus is {pick['status']} the Z travel: the image is still getting sharper at "
                 f"Z {end:g} mm (the {'top' if end == hi else 'bottom'} limit). The lens focus has "
-                f"probably moved — move Z to about {FOCUS_SUGGEST_Z:g} mm, turn the lens focus ring "
+                f"probably moved — move Z to about {suggest:g} mm, turn the lens focus ring "
                 f"until the wells are sharp, then calibrate again.")
         zc = pick["z"]
         a, b = max(lo, zc - FOCUS_FINE_HALF_MM), min(hi, zc + FOCUS_FINE_HALF_MM)
